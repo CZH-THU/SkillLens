@@ -2,10 +2,12 @@
 import { useRef, useState } from "react";
 import type { Lang } from "@/lib/i18n/messages";
 import { MESSAGES } from "@/lib/i18n/messages";
-import { loadFromFileList, type LoadedSkill } from "@/lib/spec/loader";
+import { loadFromFileList, toUploadResult, type LoadedSkill } from "@/lib/spec/loader";
 import type { SkillType } from "@/lib/llm/types";
 
 export type SkillTypeChoice = SkillType | "auto";
+export type UploadMode = "single" | "batch";
+export type UploadResult = LoadedSkill | LoadedSkill[];
 
 /**
  * One "load sample" button on the dropzone. Pre-bundled skills (e.g. the
@@ -26,7 +28,7 @@ export interface SampleEntry {
 
 interface Props {
   lang: Lang;
-  onLoad: (loaded: LoadedSkill) => void;
+  onLoad: (loaded: UploadResult) => void;
   /** Single-sample mode (legacy). Used when only one example is appropriate
    *  for the current scenario, e.g. the finance-scenario flow. */
   sampleId?: string;
@@ -36,6 +38,8 @@ interface Props {
   samples?: SampleEntry[];
   skillTypeChoice?: SkillTypeChoice;
   onSkillTypeChange?: (choice: SkillTypeChoice) => void;
+  uploadMode?: UploadMode;
+  onUploadModeChange?: (mode: UploadMode) => void;
 }
 
 const SKILL_TYPE_OPTIONS: Array<{
@@ -73,6 +77,8 @@ export default function Uploader({
   samples,
   skillTypeChoice = "auto",
   onSkillTypeChange,
+  uploadMode = "single",
+  onUploadModeChange,
 }: Props) {
   const t = MESSAGES[lang];
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -88,7 +94,20 @@ export default function Uploader({
     setBusy(true);
     try {
       const loaded = await loadFromFileList(files);
-      onLoad(loaded);
+      const result = toUploadResult(loaded);
+      if (uploadMode === "batch" && !Array.isArray(result)) {
+        setError(
+          lang === "zh"
+            ? "批量模式需要上传包含多个 skill 包的文件夹或 zip（每个子目录一份 SKILL.md）。"
+            : "Batch mode requires a folder or zip with multiple skill packages (one SKILL.md per package).",
+        );
+        return;
+      }
+      if (uploadMode === "single" && Array.isArray(result) && result.length > 1) {
+        onLoad(result);
+        return;
+      }
+      onLoad(result);
     } catch (e) {
       setError((e as Error).message || String(e));
     } finally {
@@ -98,15 +117,32 @@ export default function Uploader({
 
   function loadPasted() {
     if (!pasteBuf.trim()) return;
+    if (uploadMode === "batch") {
+      setError(
+        lang === "zh"
+          ? "批量模式请使用文件夹或 zip 上传，不支持粘贴单个 SKILL.md。"
+          : "Batch mode uses folder or zip upload; pasted text is not supported.",
+      );
+      return;
+    }
     onLoad({
       rawText: pasteBuf,
       files: [{ path: "SKILL.md", size: pasteBuf.length }],
       entryFile: "SKILL.md",
       rootName: "pasted",
+      packagePath: "",
     });
   }
 
   async function loadSample(id: string, skillType?: SkillTypeChoice) {
+    if (uploadMode === "batch") {
+      setError(
+        lang === "zh"
+          ? "批量模式下请使用「选择文件夹」上传多个 skill 包。"
+          : "In batch mode, use “Folder” to upload multiple skill packages.",
+      );
+      return;
+    }
     setError("");
     setBusy(true);
     try {
@@ -131,43 +167,101 @@ export default function Uploader({
 
   return (
     <div className="space-y-4">
-      {onSkillTypeChange && (
-        <section className="glass rounded-2xl p-4">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h3 className="text-sm font-semibold text-brand-900">
-              {lang === "zh" ? "skill 类型" : "Skill type"}
-            </h3>
-            <p className="text-xs text-stone-500">
-              {lang === "zh"
-                ? "影响 SkillLens 评估视角和 LLM 改进建议；多 skill 嵌套时优先选 pipeline。"
-                : "Sets the evaluation lens and tunes LLM fix recommendations. For multi-skill packages choose pipeline."}
-            </p>
-          </div>
-          <div className="mt-3 flex flex-wrap gap-2">
-            {SKILL_TYPE_OPTIONS.map((opt) => {
-              const active = skillTypeChoice === opt.id;
-              const t = lang === "zh" ? opt.zh : opt.en;
-              return (
+      {(onSkillTypeChange || onUploadModeChange) && (
+        <section className="glass rounded-2xl p-4 space-y-4">
+          {onSkillTypeChange && (
+            <div>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-brand-900">
+                  {lang === "zh" ? "skill 类型" : "Skill type"}
+                </h3>
+                <p className="text-xs text-stone-500">
+                  {lang === "zh"
+                    ? "影响评估视角与 LLM 改进建议；单包内多子 skill 时优先选 pipeline。"
+                    : "Sets the evaluation lens and LLM fixes; for one package with child skills, prefer pipeline."}
+                </p>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {SKILL_TYPE_OPTIONS.map((opt) => {
+                  const active = skillTypeChoice === opt.id;
+                  const label = lang === "zh" ? opt.zh : opt.en;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSkillTypeChange(opt.id)}
+                      className={[
+                        "rounded-xl px-3 py-2 text-left ring-1 transition cursor-pointer min-w-[7.5rem]",
+                        active
+                          ? "bg-brand-500 text-white ring-brand-500 shadow-sm"
+                          : "bg-white/70 text-brand-800 ring-brand-100 hover:bg-white hover:ring-brand-200",
+                      ].join(" ")}
+                      aria-pressed={active}
+                    >
+                      <div className="text-sm font-semibold">{label.label}</div>
+                      <div className={["text-[11px] leading-snug mt-0.5", active ? "text-white/85" : "text-stone-500"].join(" ")}>
+                        {label.hint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {onUploadModeChange && (
+            <div className="border-t border-brand-100/80 pt-4">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-brand-900">
+                  {lang === "zh" ? "上传模式" : "Upload mode"}
+                </h3>
+                <p className="text-xs text-stone-500">
+                  {lang === "zh"
+                    ? "与 skill 类型并列；批量模式用于多个独立 skill 包及跨包汇总统计。"
+                    : "Alongside skill type; batch mode is for multiple packages and cross-package stats."}
+                </p>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => onSkillTypeChange(opt.id)}
+                  onClick={() => onUploadModeChange("single")}
                   className={[
-                    "rounded-xl px-3 py-2 text-left ring-1 transition cursor-pointer",
-                    active
+                    "rounded-xl px-3 py-2 text-left ring-1 transition cursor-pointer min-w-[7.5rem]",
+                    uploadMode === "single"
                       ? "bg-brand-500 text-white ring-brand-500 shadow-sm"
                       : "bg-white/70 text-brand-800 ring-brand-100 hover:bg-white hover:ring-brand-200",
                   ].join(" ")}
-                  aria-pressed={active}
+                  aria-pressed={uploadMode === "single"}
                 >
-                  <div className="text-sm font-semibold">{t.label}</div>
-                  <div className={["text-[11px] leading-snug mt-0.5", active ? "text-white/85" : "text-stone-500"].join(" ")}>
-                    {t.hint}
+                  <div className="text-sm font-semibold">
+                    {lang === "zh" ? "单个 skill" : "Single skill"}
+                  </div>
+                  <div className={["text-[11px] leading-snug mt-0.5", uploadMode === "single" ? "text-white/85" : "text-stone-500"].join(" ")}>
+                    {lang === "zh" ? "一份 SKILL.md 或单个 skill 包。" : "One SKILL.md or a single skill package."}
                   </div>
                 </button>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  onClick={() => onUploadModeChange("batch")}
+                  className={[
+                    "rounded-xl px-3 py-2 text-left ring-1 transition cursor-pointer min-w-[7.5rem]",
+                    uploadMode === "batch"
+                      ? "bg-violet-600 text-white ring-violet-600 shadow-sm"
+                      : "bg-white/70 text-violet-900 ring-violet-100 hover:bg-white hover:ring-violet-200",
+                  ].join(" ")}
+                  aria-pressed={uploadMode === "batch"}
+                >
+                  <div className="text-sm font-semibold">
+                    {lang === "zh" ? "批量模式" : "Batch mode"}
+                  </div>
+                  <div className={["text-[11px] leading-snug mt-0.5", uploadMode === "batch" ? "text-white/85" : "text-stone-500"].join(" ")}>
+                    {lang === "zh"
+                      ? "文件夹 / zip 内含多个 skill 包，支持切换与汇总统计。"
+                      : "Folder or zip with multiple packages; switch skills and view aggregate stats."}
+                  </div>
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
       <div
@@ -210,8 +304,19 @@ export default function Uploader({
             ? (lang === "zh" ? "解析中…" : "Parsing…")
             : dragOver
               ? t.dropFile
-              : t.uploadHint}
+              : uploadMode === "batch"
+                ? (lang === "zh"
+                  ? "拖入含多个 skill 包的文件夹或 zip"
+                  : "Drop a folder or zip with multiple skill packages")
+                : t.uploadHint}
         </div>
+        {uploadMode === "batch" && (
+          <p className="mt-2 text-xs text-violet-700/90 max-w-lg mx-auto">
+            {lang === "zh"
+              ? "每个子目录需有且仅有一份 SKILL.md；完成后可对每个 skill 深度评测并查看跨包汇总。"
+              : "Each subfolder needs exactly one SKILL.md; run deep review per skill, then see cross-package stats."}
+          </p>
+        )}
         <div className="mt-4 flex flex-wrap gap-2 justify-center">
           <button
             onClick={() => fileInputRef.current?.click()}

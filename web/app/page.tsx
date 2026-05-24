@@ -1,6 +1,10 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import Uploader, { type SkillTypeChoice, type SampleEntry } from "@/components/Uploader";
+import Uploader, { type SkillTypeChoice, type SampleEntry, type UploadMode } from "@/components/Uploader";
+import BatchReviewPanel, {
+  DEFAULT_SKILL_RUN_STATE,
+  type SkillRunState,
+} from "@/components/BatchReviewPanel";
 import ScoreRadar from "@/components/ScoreRadar";
 import PillarSection from "@/components/PillarSection";
 import SuggestionCard from "@/components/SuggestionCard";
@@ -9,14 +13,12 @@ import SubSkillsCard from "@/components/SubSkillsCard";
 import { RUBRIC } from "@/lib/rubric/rubric";
 import { parseSkill } from "@/lib/spec/parser";
 import { aggregateScore, type GeneralWeightOverrides } from "@/lib/scoring/aggregate";
-import { runLlmReview } from "@/lib/scoring/llm-client";
-import { fetchMarketSurvey } from "@/lib/market/client";
-import { isMarketSurvey } from "@/lib/market/types";
+import { runSkillDeepReview } from "@/lib/scoring/run-skill-deep-review";
 import { MESSAGES, type Lang } from "@/lib/i18n/messages";
 import type { CheckResult, PillarResult, ScoreReport, ValueType } from "@/lib/rubric/types";
 import type { LlmReviewResponse } from "@/lib/llm/types";
 import type { MarketSurveyResult } from "@/lib/market/types";
-import type { LoadedSkill } from "@/lib/spec/loader";
+import { skillInstanceKey, type LoadedSkill } from "@/lib/spec/loader";
 import { FINANCE_SCENARIOS, getFinancePillarsForScenario, type FinanceScenarioId } from "@/lib/domain/finance";
 import {
   buildFinanceExpertReport,
@@ -134,131 +136,152 @@ const FINANCE_SAMPLE_BY_SCENARIO: Record<FinanceScenarioId, { id: string; nameZh
 
 export default function HomePage() {
   const [loaded, setLoaded] = useState<LoadedSkill | null>(null);
+  const [batchSkills, setBatchSkills] = useState<LoadedSkill[] | null>(null);
+  const [activeBatchIndex, setActiveBatchIndex] = useState(0);
+  const [runStates, setRunStates] = useState<Record<string, SkillRunState>>({});
   const [lang, setLang] = useState<Lang>("zh");
   const [pdfBusy, setPdfBusy] = useState(false);
   const [weights, setWeights] = useState<GeneralWeightOverrides>(() => defaultGeneralWeights());
-  /** 用户主动点"启动完整评测"才会变 true（v3 分两层流程） */
-  const [llmEnabled, setLlmEnabled] = useState(false);
-  const [llmResults, setLlmResults] = useState<Map<string, CheckResult> | null>(null);
-  const [llmMeta, setLlmMeta] = useState<{ valueType?: ValueType; reason?: string } | null>(null);
-  const [llmState, setLlmState] = useState<LlmState>({ status: "idle" });
-  const [retryNonce, setRetryNonce] = useState(0);
-  const [marketSurvey, setMarketSurvey] = useState<MarketSurveyResult | null>(null);
   const [reviewMode, setReviewMode] = useState<ReviewMode>("general");
   const [financeScenario, setFinanceScenario] = useState<FinanceScenarioId>("stock_trading");
   const [financeWeights, setFinanceWeights] = useState<FinanceWeightOverrides>({});
   const [activeReportTab, setActiveReportTab] = useState<"finance" | "general">("finance");
   const [skillTypeChoice, setSkillTypeChoice] = useState<SkillTypeChoice>("auto");
+  const [uploadMode, setUploadMode] = useState<UploadMode>("single");
+  const [batchOrchestratorRunning, setBatchOrchestratorRunning] = useState(false);
+
+  const activeLoaded =
+    uploadMode === "batch" && batchSkills ? batchSkills[activeBatchIndex] : loaded;
+  const activeSkillKey = activeLoaded ? skillInstanceKey(activeLoaded) : null;
+  const activeState = activeSkillKey ? runStates[activeSkillKey] ?? DEFAULT_SKILL_RUN_STATE : DEFAULT_SKILL_RUN_STATE;
+
+  const setActiveState = (updater: (current: SkillRunState) => SkillRunState) => {
+    if (!activeSkillKey) return;
+    setRunStates((prev) => ({
+      ...prev,
+      [activeSkillKey]: updater(prev[activeSkillKey] ?? DEFAULT_SKILL_RUN_STATE),
+    }));
+  };
 
   const skill = useMemo(() => {
-    if (!loaded) return null;
+    if (!activeLoaded) return null;
     return parseSkill({
-      rawText: loaded.rawText,
-      files: loaded.files,
-      entryFile: loaded.entryFile,
+      rawText: activeLoaded.rawText,
+      files: activeLoaded.files,
+      entryFile: activeLoaded.entryFile,
     });
-  }, [loaded]);
-
-  // 切换 skill 时重置所有 LLM / market 状态
-  useEffect(() => {
-    setLlmResults(null);
-    setLlmMeta(null);
-    setLlmState({ status: "idle" });
-    setLlmEnabled(false);
-    setMarketSurvey(null);
-  }, [loaded]);
-
-  useEffect(() => {
-    if (!llmEnabled) {
-      setLlmResults(null);
-      setLlmMeta(null);
-      setLlmState({ status: "idle" });
-      setMarketSurvey(null);
-    }
-  }, [llmEnabled]);
+  }, [activeLoaded]);
 
   useEffect(() => {
     setFinanceWeights({});
   }, [financeScenario]);
 
   useEffect(() => {
-    if (!skill || !llmEnabled) return;
+    if (!activeSkillKey) return;
+    const state = runStates[activeSkillKey] ?? DEFAULT_SKILL_RUN_STATE;
+    if (!state.llmEnabled && (state.llmState.status !== "idle" || state.llmResults || state.llmMeta || state.marketSurvey)) {
+      setActiveState((prev) => ({
+        ...prev,
+        llmState: { status: "idle" },
+        llmResults: null,
+        llmMeta: null,
+        marketSurvey: null,
+      }));
+    }
+  }, [activeSkillKey, runStates]);
+
+  useEffect(() => {
+    if (batchOrchestratorRunning) return;
+    if (!skill || !activeSkillKey || !activeState.llmEnabled) return;
     let cancelled = false;
     const ctl = new AbortController();
-    setLlmState({ status: "running" });
-    setMarketSurvey(null);
+    setActiveState((prev) => ({ ...prev, llmState: { status: "running" }, marketSurvey: null }));
     (async () => {
       try {
-        // 1) 先做 GitHub 市场调研（失败不阻塞，软降级为 null）
-        const survey = await fetchMarketSurvey(
-          {
-            name: typeof skill.meta.name === "string" ? skill.meta.name : undefined,
-            description: typeof skill.meta.description === "string" ? skill.meta.description : undefined,
-            tags: Array.isArray(skill.meta.tags) ? (skill.meta.tags as string[]) : undefined,
-            body: skill.body,
-          },
-          { signal: ctl.signal },
-        ).catch((e) => {
-          if ((e as Error).name === "AbortError") throw e;
-          return { error: "network" as const, detail: (e as Error).message };
-        });
-        if (cancelled) return;
-        setMarketSurvey(survey);
-
-        // 2) 再调 LLM，把 survey（成功时）塞进去
-        const surveyForLlm = isMarketSurvey(survey) && survey.repos.length > 0 ? survey : undefined;
-        const { response, results } = await runLlmReview(skill, RUBRIC, {
+        const result = await runSkillDeepReview(skill, RUBRIC, {
           signal: ctl.signal,
-          marketSurvey: surveyForLlm,
           lang,
-          expertReview: reviewMode === "finance"
-            ? { domain: "finance", scenario: financeScenario }
-            : undefined,
+          reviewMode,
+          financeScenario,
           skillType: skillTypeChoice,
         });
-        if (cancelled) return;
-        setLlmResults(results);
-        setLlmMeta({
-          valueType: response.meta?.value_type,
-          reason: response.meta?.value_type_reason,
-        });
-        setLlmState({ status: "ok", response });
-      } catch (e) {
-        if (cancelled) return;
-        if ((e as Error).name === "AbortError") return;
-        const msg = (e as Error).message || "unknown";
-        const m = msg.match(/^(\d+)::([a-z_]+)::(.*)$/s);
-        const httpStatus = m ? Number(m[1]) : undefined;
-        const reason = (m?.[2] as LlmErrorReason | undefined) ??
-          (httpStatus === 429 ? "rate_limited" : "unknown");
-        const detail = m?.[3] ?? msg;
-        setLlmState({ status: "error", message: detail, reason, httpStatus });
+        if (cancelled || "aborted" in result) {
+          setActiveState((prev) =>
+            prev.llmState.status === "running"
+              ? { ...prev, llmState: { status: "idle" } }
+              : prev,
+          );
+          return;
+        }
+        if (result.ok) {
+          setActiveState((prev) => ({
+            ...prev,
+            llmResults: result.llmResults,
+            llmMeta: result.llmMeta,
+            llmState: { status: "ok", response: result.response },
+            marketSurvey: result.marketSurvey,
+            llmEnabled: true,
+          }));
+        } else {
+          setActiveState((prev) => ({
+            ...prev,
+            llmState: {
+              status: "error",
+              message: result.message,
+              reason: result.reason,
+              httpStatus: result.httpStatus,
+            },
+            marketSurvey: result.marketSurvey,
+            llmEnabled: true,
+          }));
+        }
+      } catch {
+        if (!cancelled) return;
+        setActiveState((prev) =>
+          prev.llmState.status === "running"
+            ? { ...prev, llmState: { status: "idle" } }
+            : prev,
+        );
       }
     })();
     return () => {
       cancelled = true;
       ctl.abort();
     };
-  }, [skill, llmEnabled, retryNonce, lang, reviewMode, financeScenario, skillTypeChoice]);
+  }, [
+    skill,
+    activeSkillKey,
+    activeState.llmEnabled,
+    activeState.retryNonce,
+    lang,
+    reviewMode,
+    financeScenario,
+    skillTypeChoice,
+    batchOrchestratorRunning,
+  ]);
 
   const report: ScoreReport | null = useMemo(() => {
     if (!skill) return null;
     const base = aggregateScore(skill, RUBRIC, {
       weightOverrides: weights,
-      llmResults: llmResults ?? undefined,
+      llmResults: activeState.llmResults ?? undefined,
       language: lang,
       skillType: skillTypeChoice,
     });
     return {
       ...base,
-      valueType: llmMeta?.valueType,
-      valueTypeReason: llmMeta?.reason,
+      valueType: activeState.llmMeta?.valueType,
+      valueTypeReason: activeState.llmMeta?.reason,
     };
-  }, [skill, weights, llmResults, llmMeta, lang, skillTypeChoice]);
+  }, [skill, weights, activeState.llmResults, activeState.llmMeta, lang, skillTypeChoice]);
 
   const t = MESSAGES[lang];
-  const llmIdle = llmState.status === "idle" || llmState.status === "error";
-  const showFullEvalCta = report && !report.llmComplete && llmState.status !== "running";
+  const llmIdle = activeState.llmState.status === "idle" || activeState.llmState.status === "error";
+  const showFullEvalCta =
+    report &&
+    !report.llmComplete &&
+    activeState.llmState.status !== "running" &&
+    !(uploadMode === "batch" && batchSkills);
   const financeSample = FINANCE_SAMPLE_BY_SCENARIO[financeScenario];
   const sampleId = reviewMode === "finance" ? financeSample.id : "pr-reviewer";
   const sampleLabel = reviewMode === "finance"
@@ -292,9 +315,9 @@ export default function HomePage() {
     [lang],
   );
   const financeExpertReport = useMemo<FinanceExpertReport | null>(() => {
-    if (reviewMode !== "finance" || !llmResults) return null;
-    return buildFinanceExpertReport(llmResults, financeScenario, financeWeights);
-  }, [reviewMode, llmResults, financeScenario, financeWeights]);
+    if (reviewMode !== "finance" || !activeState.llmResults) return null;
+    return buildFinanceExpertReport(activeState.llmResults, financeScenario, financeWeights);
+  }, [reviewMode, activeState.llmResults, financeScenario, financeWeights]);
 
   return (
     <main className="max-w-7xl mx-auto px-4 py-10 md:py-14 space-y-10">
@@ -327,18 +350,60 @@ export default function HomePage() {
           />
           <Uploader
             lang={lang}
-            onLoad={setLoaded}
+            onLoad={(payload) => {
+              if (Array.isArray(payload)) {
+                if (uploadMode === "batch") {
+                  setLoaded(null);
+                  setBatchSkills(payload);
+                  setActiveBatchIndex(0);
+                  setRunStates({});
+                } else {
+                  setBatchSkills(null);
+                  setLoaded(payload[0]!);
+                  setRunStates({});
+                }
+              } else {
+                setBatchSkills(null);
+                setLoaded(payload);
+                setRunStates({});
+              }
+            }}
             sampleId={sampleId}
             sampleLabel={sampleLabel}
             samples={reviewMode === "finance" ? undefined : generalSamples}
             skillTypeChoice={skillTypeChoice}
             onSkillTypeChange={setSkillTypeChoice}
+            uploadMode={uploadMode}
+            onUploadModeChange={(mode) => {
+              setUploadMode(mode);
+              if (mode === "single" && batchSkills) {
+                setLoaded(batchSkills[activeBatchIndex] ?? batchSkills[0]!);
+                setBatchSkills(null);
+                setActiveBatchIndex(0);
+              }
+            }}
           />
         </div>
       )}
 
       {report && skill && (
         <div className="space-y-8">
+          {uploadMode === "batch" && batchSkills && (
+            <BatchReviewPanel
+              lang={lang}
+              batchSkills={batchSkills}
+              runStates={runStates}
+              setRunStates={setRunStates}
+              activeBatchIndex={activeBatchIndex}
+              setActiveBatchIndex={setActiveBatchIndex}
+              reviewMode={reviewMode}
+              financeScenario={financeScenario}
+              financeWeights={financeWeights}
+              weights={weights}
+              skillTypeChoice={skillTypeChoice}
+              onOrchestratorRunningChange={setBatchOrchestratorRunning}
+            />
+          )}
           {/* ===== Dashboard header: 通用模式只展示通用；垂类模式展示通用基线 + 当前垂类 ===== */}
           <section className="grid grid-cols-1 xl:grid-cols-5 gap-6 items-stretch">
             <div className={reviewMode === "finance"
@@ -371,12 +436,12 @@ export default function HomePage() {
                   <dd className="font-mono text-slate-700">{formatSpec(report.spec, lang)}</dd>
                   <dt>{t.generatedAt}</dt>
                   <dd className="font-mono text-[11px] text-slate-700">{new Date(report.generatedAt).toLocaleString()}</dd>
-                  {llmState.status === "ok" && (
+                  {activeState.llmState.status === "ok" && (
                     <>
                       <dt>{t.llmProvider}</dt>
                       <dd className="font-mono text-slate-700">
-                        {llmState.response.provider}
-                        {llmState.response.cached && <span className="ml-1 text-emerald-600">({t.llmCached})</span>}
+                        {activeState.llmState.response.provider}
+                        {activeState.llmState.response.cached && <span className="ml-1 text-emerald-600">({t.llmCached})</span>}
                       </dd>
                     </>
                   )}
@@ -404,7 +469,11 @@ export default function HomePage() {
                   <SubSkillsCard subSkills={report.subSkills} lang={lang} variant="inline" />
                 )}
                 <button
-                  onClick={() => { setLoaded(null); }}
+                  onClick={() => {
+                    setLoaded(null);
+                    setBatchSkills(null);
+                    setRunStates({});
+                  }}
                   className="text-xs text-brand-600 hover:underline"
                 >
                   ← {lang === "zh" ? "重新上传" : "Upload another"}
@@ -453,7 +522,7 @@ export default function HomePage() {
                   <p className="mt-0.5 text-xs text-slate-500">{t.fullEvalNote}</p>
                 </div>
                 <button
-                  onClick={() => setLlmEnabled(true)}
+                  onClick={() => setActiveState((prev) => ({ ...prev, llmEnabled: true }))}
                   className="rounded-xl bg-brand-500 hover:bg-brand-600 text-white px-5 py-2.5 text-sm font-medium shrink-0"
                 >
                   {t.startFullEval}
@@ -467,7 +536,7 @@ export default function HomePage() {
             </section>
           )}
 
-          {llmState.status === "running" && (
+          {activeState.llmState.status === "running" && (
             <section className="rounded-2xl ring-1 ring-brand-200 bg-brand-50/70 p-4">
               <div className="text-sm text-brand-700 inline-flex items-center gap-2">
                 <span className="inline-block w-3 h-3 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />
@@ -476,22 +545,22 @@ export default function HomePage() {
             </section>
           )}
 
-          {llmState.status === "ok" && (
+          {activeState.llmState.status === "ok" && (
             <section className="rounded-2xl ring-1 ring-emerald-200 bg-emerald-50/40 p-4 text-sm">
               <span className="text-emerald-700 font-medium">{t.llmDone}</span>
-              {llmState.response.provider === "mock" && (
+              {activeState.llmState.response.provider === "mock" && (
                 <span className="ml-3 text-amber-700">{t.llmMockBanner}</span>
               )}
             </section>
           )}
 
-          {llmState.status === "error" && (
+          {activeState.llmState.status === "error" && (
             <section className="rounded-2xl ring-1 ring-rose-200 bg-rose-50/40 p-4 text-sm space-y-2">
-              <div className="text-rose-700 font-medium">{t.llmErrorTitle[llmState.reason] ?? t.llmFailed}</div>
-              <div className="text-xs text-rose-500">{t.llmErrorHint[llmState.reason] ?? ""}</div>
+              <div className="text-rose-700 font-medium">{t.llmErrorTitle[activeState.llmState.reason] ?? t.llmFailed}</div>
+              <div className="text-xs text-rose-500">{t.llmErrorHint[activeState.llmState.reason] ?? ""}</div>
               <div className="flex items-center gap-3 pt-1">
                 <button
-                  onClick={() => setRetryNonce((n) => n + 1)}
+                  onClick={() => setActiveState((prev) => ({ ...prev, retryNonce: prev.retryNonce + 1 }))}
                   className="text-[12px] rounded-md bg-rose-500 hover:bg-rose-600 text-white px-3 py-1"
                 >
                   {t.llmRetry}
@@ -501,7 +570,7 @@ export default function HomePage() {
                     {t.llmErrorDetail}
                   </summary>
                   <pre className="mt-1 text-[11px] text-slate-500 whitespace-pre-wrap break-all">
-                    {llmState.message.slice(0, 300)}
+                    {activeState.llmState.message.slice(0, 300)}
                   </pre>
                 </details>
               </div>
@@ -544,7 +613,7 @@ export default function HomePage() {
                     report={report}
                     financeExpertReport={financeExpertReport}
                     lang={lang}
-                    filename={loaded?.rootName || "report"}
+                    filename={activeLoaded?.rootName || "report"}
                     pdfBusy={pdfBusy}
                     setPdfBusy={setPdfBusy}
                   />
@@ -563,12 +632,12 @@ export default function HomePage() {
                       onWeightsChange={setWeights}
                       onResetWeights={() => setWeights(defaultGeneralWeights())}
                       extra={
-                        p.id === "market" && (llmState.status === "running" || marketSurvey)
+                        p.id === "market" && (activeState.llmState.status === "running" || activeState.marketSurvey)
                           ? (
                             <MarketSurveyCard
                               lang={lang}
-                              result={marketSurvey}
-                              loading={llmState.status === "running" && !marketSurvey}
+                              result={activeState.marketSurvey}
+                              loading={activeState.llmState.status === "running" && !activeState.marketSurvey}
                             />
                           )
                           : undefined
@@ -582,7 +651,7 @@ export default function HomePage() {
                     report={report}
                     financeExpertReport={financeExpertReport}
                     lang={lang}
-                    filename={loaded?.rootName || "report"}
+                    filename={activeLoaded?.rootName || "report"}
                     pdfBusy={pdfBusy}
                     setPdfBusy={setPdfBusy}
                   />

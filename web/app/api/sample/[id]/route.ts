@@ -43,6 +43,7 @@ interface SamplePayload {
   files: SampleFile[];
   entryFile: string;
   rootName: string;
+  packagePath: string;
 }
 
 async function walk(dir: string, base: string): Promise<SampleFile[]> {
@@ -86,6 +87,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       files,
       entryFile: "SKILL.md",
       rootName: id,
+      packagePath: "",
     };
     return NextResponse.json(payload, {
       headers: { "Cache-Control": "public, max-age=300" },
